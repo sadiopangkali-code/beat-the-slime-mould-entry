@@ -46,6 +46,14 @@ def adaptive_targets(city):
     # dense mid-size city: real network usually stronger than sprawl suggests
     if mean_cell > 2500 and 3e6 <= pop <= 14e6:
         cov += 0.04; det -= 0.04
+    # sprawling, non-dense cities (Sydney/Toronto form) have far weaker real
+    # railways than the compact gradient implies; relax there only. Dense
+    # cities keep strict targets (rail-rich East-Asian form).
+    if mean_cell <= 2800:
+        f = min(1.0, max(0.0, (wrad - 14.0) / 2.0))
+        cov += -0.04 * f
+        det += 0.06 * f
+        cut *= 1.0 + 1.0 * f
     print(f"targets wrad={wrad:.1f} popM={pop/1e6:.1f} meanCell={mean_cell:.0f} cov={cov:.3f} det={det:.3f} cut={cut:.3f}", file=sys.stderr)
     return cov, det, cut
 
@@ -251,83 +259,123 @@ def build(city):
         return dict(cov=cov, det=det, cut=bad / tot, tot=tot, Pall=Pall, D=D,
                     comp=comp, depth=depth, pref=pref, up=up, bridge_ids={int(ei[i]) for i,b in enumerate(is_br) if b})
 
-    st = state(alive, cnt)
-    for it in range(600):
-        if st["cov"] >= T_PEOPLE and st["det"] <= T_DETOUR and st["cut"] <= T_CUT:
-            break
-        incomp = np.isfinite(st["Pall"][0])
-        cand_idx = np.where(~alive & (incomp[ea] | incomp[eb]))[0]
-        # coverage gain
-        uncovered_w = np.where(cnt == 0, W, 0.0)
-        cov_gain = inc[cand_idx] @ uncovered_w / total_pop
-        # detour gain
-        Pall, D = st["Pall"], st["D"]
-        u, v, l = ea[cand_idx], eb[cand_idx], lengths[cand_idx]
-        # A[i,j,c] via broadcasting chunks
-        det_gain = np.zeros(len(cand_idx))
-        for s in range(0, len(cand_idx), 250):
-            uu, vv, ll = u[s:s+250], v[s:s+250], l[s:s+250]
-            via1 = Pall[:, uu][:, None, :] + ll[None, None, :] + Pall[:, vv][None, :, :]
-            via2 = Pall[:, vv][:, None, :] + ll[None, None, :] + Pall[:, uu][None, :, :]
-            newd = np.minimum(D[:, :, None], np.minimum(via1, via2))
-            det_gain[s:s+250] = ((D[:, :, None] - newd)[iu[0], iu[1], :] / S[iu][:, None]).mean(0)
-        # bridge gain
-        comp, depth, pref, up = st["comp"], st["depth"], st["pref"], st["up"]
-        cu, cv = comp[u], comp[v]
-        anc = lca_many(up, depth, cu, cv)
-        br_gain = pref[cu] + pref[cv] - 2 * pref[anc]
-        # weights: zero out components already satisfied (with small margin)
-        w_cov = W_COV if st["cov"] < T_PEOPLE + 0.005 else 0.0
-        w_det = W_DET if st["det"] > T_DETOUR - 0.005 else 0.0
-        w_br = W_BR if st["cut"] > T_CUT * 0.8 else 0.0
-        value = w_cov * cov_gain + w_det * det_gain + w_br * br_gain
-        score = value / lengths[cand_idx]
-        best = int(np.argmax(score))
-        if score[best] <= 1e-9:
-            break
-        ei = cand_idx[best]
-        alive[ei] = True
-        cnt = cnt + np.asarray(inc[ei].todense()).ravel()
+    def repair(alive, cnt):
+        # reconnect peak components cheapest-first (needed after LNS destroy)
+        while True:
+            parent = list(range(n))
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]; x = parent[x]
+                return x
+            for ei in np.where(alive)[0]:
+                ra, rb = find(int(ea[ei])), find(int(eb[ei]))
+                if ra != rb: parent[ra] = rb
+            if len({find(i) for i in range(npeaks)}) <= 1:
+                break
+            cand = [ei for ei in range(E) if not alive[ei] and find(int(ea[ei])) != find(int(eb[ei]))]
+            if not cand:
+                break
+            ei = min(cand, key=lambda i: lengths[i])
+            alive[ei] = True
+            cnt = cnt + np.asarray(inc[ei].todense()).ravel()
         st = state(alive, cnt)
-    print(f"grown km={st['tot']:.0f} cov={st['cov']:.3f} det={st['det']:.3f} cut={st['cut']:.3f} edges={alive.sum()}", file=sys.stderr)
-    # prune: try removing edges, least coverage-loss-per-km first, repeat
-    for _pass in range(3):
-        removed = 0
-        ei_list = list(np.where(alive)[0])
-        # coverage loss if removed
-        only_w = np.where(cnt == 1, W, 0.0)
-        loss = inc[ei_list] @ only_w / total_pop
-        order = [ei_list[i] for i in np.argsort(loss / lengths[ei_list])]
-        for ei in order:
-            if not alive[ei] or ei in st["bridge_ids"]:
-                continue
-            cnt2 = cnt - np.asarray(inc[ei].todense()).ravel()
-            if W[cnt2 > 0].sum() / total_pop < T_PEOPLE:
-                continue
-            alive[ei] = False
-            st2 = state(alive, cnt2)
-            if st2["det"] <= T_DETOUR and st2["cut"] <= T_CUT and np.isfinite(st2["D"]).all():
-                cnt = cnt2; st = st2; removed += 1
-            else:
-                alive[ei] = True
-        if not removed:
-            break
-    # leaf-spur prune: remove degree-1 non-peak edges while coverage holds
-    changed = True
-    while changed:
-        changed = False
-        deg = np.zeros(n, dtype=int)
-        for ei in np.where(alive)[0]:
-            deg[ea[ei]] += 1; deg[eb[ei]] += 1
-        for ei in list(np.where(alive)[0]):
-            a, b = edges[ei]
-            if (deg[a] == 1 and a >= npeaks) or (deg[b] == 1 and b >= npeaks):
+        for it in range(600):
+            if st["cov"] >= T_PEOPLE and st["det"] <= T_DETOUR and st["cut"] <= T_CUT:
+                break
+            incomp = np.isfinite(st["Pall"][0])
+            cand_idx = np.where(~alive & (incomp[ea] | incomp[eb]))[0]
+            # coverage gain
+            uncovered_w = np.where(cnt == 0, W, 0.0)
+            cov_gain = inc[cand_idx] @ uncovered_w / total_pop
+            # detour gain
+            Pall, D = st["Pall"], st["D"]
+            u, v, l = ea[cand_idx], eb[cand_idx], lengths[cand_idx]
+            # A[i,j,c] via broadcasting chunks
+            det_gain = np.zeros(len(cand_idx))
+            for s in range(0, len(cand_idx), 250):
+                uu, vv, ll = u[s:s+250], v[s:s+250], l[s:s+250]
+                via1 = Pall[:, uu][:, None, :] + ll[None, None, :] + Pall[:, vv][None, :, :]
+                via2 = Pall[:, vv][:, None, :] + ll[None, None, :] + Pall[:, uu][None, :, :]
+                newd = np.minimum(D[:, :, None], np.minimum(via1, via2))
+                det_gain[s:s+250] = ((D[:, :, None] - newd)[iu[0], iu[1], :] / S[iu][:, None]).mean(0)
+            # bridge gain
+            comp, depth, pref, up = st["comp"], st["depth"], st["pref"], st["up"]
+            cu, cv = comp[u], comp[v]
+            anc = lca_many(up, depth, cu, cv)
+            br_gain = pref[cu] + pref[cv] - 2 * pref[anc]
+            # weights: zero out components already satisfied (with small margin)
+            w_cov = W_COV if st["cov"] < T_PEOPLE + 0.005 else 0.0
+            w_det = W_DET if st["det"] > T_DETOUR - 0.005 else 0.0
+            w_br = W_BR if st["cut"] > T_CUT * 0.8 else 0.0
+            value = w_cov * cov_gain + w_det * det_gain + w_br * br_gain
+            score = value / lengths[cand_idx]
+            best = int(np.argmax(score))
+            if score[best] <= 1e-9:
+                break
+            ei = cand_idx[best]
+            alive[ei] = True
+            cnt = cnt + np.asarray(inc[ei].todense()).ravel()
+            st = state(alive, cnt)
+        print(f"grown km={st['tot']:.0f} cov={st['cov']:.3f} det={st['det']:.3f} cut={st['cut']:.3f} edges={alive.sum()}", file=sys.stderr)
+        # prune: try removing edges, least coverage-loss-per-km first, repeat
+        for _pass in range(3):
+            removed = 0
+            ei_list = list(np.where(alive)[0])
+            # coverage loss if removed
+            only_w = np.where(cnt == 1, W, 0.0)
+            loss = inc[ei_list] @ only_w / total_pop
+            order = [ei_list[i] for i in np.argsort(loss / lengths[ei_list])]
+            for ei in order:
+                if not alive[ei] or ei in st["bridge_ids"]:
+                    continue
                 cnt2 = cnt - np.asarray(inc[ei].todense()).ravel()
-                if W[cnt2 > 0].sum() / total_pop >= T_PEOPLE:
-                    alive[ei] = False; cnt = cnt2; changed = True
-                    deg[a] -= 1; deg[b] -= 1
-    st = state(alive, cnt)
-    print(f"pruned km={st['tot']:.0f} cov={st['cov']:.3f} det={st['det']:.3f} cut={st['cut']:.3f} edges={alive.sum()}", file=sys.stderr)
+                if W[cnt2 > 0].sum() / total_pop < T_PEOPLE:
+                    continue
+                alive[ei] = False
+                st2 = state(alive, cnt2)
+                if st2["det"] <= T_DETOUR and st2["cut"] <= T_CUT and np.isfinite(st2["D"]).all():
+                    cnt = cnt2; st = st2; removed += 1
+                else:
+                    alive[ei] = True
+            if not removed:
+                break
+        # leaf-spur prune: remove degree-1 non-peak edges while coverage holds
+        changed = True
+        while changed:
+            changed = False
+            deg = np.zeros(n, dtype=int)
+            for ei in np.where(alive)[0]:
+                deg[ea[ei]] += 1; deg[eb[ei]] += 1
+            for ei in list(np.where(alive)[0]):
+                a, b = edges[ei]
+                if (deg[a] == 1 and a >= npeaks) or (deg[b] == 1 and b >= npeaks):
+                    cnt2 = cnt - np.asarray(inc[ei].todense()).ravel()
+                    if W[cnt2 > 0].sum() / total_pop >= T_PEOPLE:
+                        alive[ei] = False; cnt = cnt2; changed = True
+                        deg[a] -= 1; deg[b] -= 1
+        st = state(alive, cnt)
+        # leaf pruning can push cut-off over target; add best bridge chords back
+        for _ in range(25):
+            if st["cut"] <= T_CUT:
+                break
+            incomp = np.isfinite(st["Pall"][0])
+            cand_idx = np.where(~alive & incomp[ea] & incomp[eb])[0]
+            if len(cand_idx) == 0:
+                break
+            comp, depth, pref, up = st["comp"], st["depth"], st["pref"], st["up"]
+            cu, cv = comp[ea[cand_idx]], comp[eb[cand_idx]]
+            anc = lca_many(up, depth, cu, cv)
+            gain = pref[cu] + pref[cv] - 2 * pref[anc]
+            best = int(np.argmax(gain / lengths[cand_idx]))
+            if gain[best] <= 0:
+                break
+            ei = cand_idx[best]
+            alive[ei] = True
+            cnt = cnt + np.asarray(inc[ei].todense()).ravel()
+            st = state(alive, cnt)
+        print(f"pruned km={st['tot']:.0f} cov={st['cov']:.3f} det={st['det']:.3f} cut={st['cut']:.3f} edges={alive.sum()}", file=sys.stderr)
+        return alive, cnt, st
+    alive, cnt, st = repair(alive, cnt)
 
     def local_search():
         nonlocal alive, cnt, st, inc
@@ -489,6 +537,12 @@ CONFIGS = [
     dict(K_HUBS=200, SEED=2024, W_COV=1200, W_DET=1400, W_BR=4),
     dict(K_HUBS=260, SEED=77, W_COV=1800, W_DET=800, W_BR=8),
     dict(K_HUBS=170, SEED=31, W_COV=700, W_DET=2000, W_BR=5),
+    dict(K_HUBS=140, SEED=3, W_BR=5),
+    dict(K_HUBS=320, SEED=11, W_COV=1000, W_DET=1300, W_BR=3),
+    dict(K_HUBS=190, SEED=55, W_COV=2000, W_DET=900, W_BR=2),
+    dict(K_HUBS=240, SEED=314, W_BR=7),
+    dict(K_HUBS=160, SEED=2718, W_COV=800, W_DET=1800, W_BR=4),
+    dict(K_HUBS=280, SEED=161, W_COV=1600, W_DET=1100, W_BR=6),
 ]
 
 if __name__ == "__main__":
